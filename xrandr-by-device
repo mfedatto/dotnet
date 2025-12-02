@@ -45,7 +45,16 @@ if (args.Length > 1
     xrandrCommand = outputArgumentRegex.Replace(xrandrCommand, $"--output {outputName}");
   }
 
-  Console.WriteLine(xrandrCommand);
+  if (xrandrCommandDevicesRegex.IsMatch(xrandrCommand))
+  {
+    return 1;
+  }
+
+  string[] splittedCommand = xrandrCommand.Split(' ');
+  string command = splittedCommand[0];
+  string arguments = string.Join(' ', splittedCommand[1..]);
+
+  Console.WriteLine(arguments);
 
   return 0;
 }
@@ -83,7 +92,7 @@ if (args.Length == 1
   {
     List<string> propertiesKeyValuesList = new();
 
-    foreach(string propertyKey in monitorOutput?.Properties.Keys)
+    foreach(string propertyKey in monitorOutput.Properties.Keys)
     {
       propertiesKeyValuesList.Add($"{{ 'key': '{propertyKey}', 'value': '{monitorOutput?.Properties[propertyKey]}' }}");
     }
