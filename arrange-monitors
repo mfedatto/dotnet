@@ -1,0 +1,283 @@
+#!/usr/bin/env dotnet
+
+using System;
+using System.Diagnostics;
+using System.Linq;
+using System.Collections.Generic;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Security.Cryptography;
+
+string xrandrProps;
+string[] xrandrPropsLines;
+ScreenInfo screenInfo;
+MonitorOutput[]? xrandrMonitors = null;
+string? targetDevice = null;
+string? targetOutput = null;
+
+if (!DependenciesMet()) return 1;
+
+GatherXrandrProps();
+ParseScreenInfo();
+ParseMonitorOutputs();
+ComputeEdidHash();
+
+if (args.Length == 2
+  && args[0] == "--device") {
+  targetDevice = args[1];
+  Console.WriteLine(
+    xrandrMonitors?
+      .Where(@item => @item.Properties.ContainsKey("Hash") && @item.Properties["Hash"] == targetDevice)
+      .Select(@item => @item.Name)
+      .FirstOrDefault());
+
+  return 0;
+}
+
+if (args.Length == 2
+  && args[0] == "--output") {
+  targetOutput = args[1];
+  Console.WriteLine(
+    xrandrMonitors?
+      .Where(@item => @item.Properties.ContainsKey("Hash") && @item.Name == targetOutput)
+      .Select(@item => @item.Properties["Hash"])
+      .FirstOrDefault());
+
+  return 0;
+}
+
+ShowMonitors(true);
+ShowMonitors(false);
+
+return 0;
+
+void ShowMonitors(bool connected = true)
+{
+  if (xrandrMonitors is not null)
+  {
+    foreach(MonitorOutput xrandrMonitor
+      in xrandrMonitors.Where(@item => @item.Connected == connected))
+    {
+      string connectionDescription = 
+        xrandrMonitor.Connected
+          ? "connected"
+          : "disconnected";
+      string hash = xrandrMonitor.Properties.ContainsKey("Hash")
+        ? $" to device {xrandrMonitor.Properties["Hash"]}"
+        : "";
+
+      Console.WriteLine($"Output {xrandrMonitor.Name} {connectionDescription}{hash}");
+    }
+  }
+}
+
+void ComputeEdidHash() {
+  if (xrandrMonitors is not null)
+  {
+    foreach(MonitorOutput xrandrMonitor
+      in xrandrMonitors.Where(@item => @item.Properties.ContainsKey("EDID")))
+    {
+      string edidHash = ComputeChecksum(xrandrMonitor.Properties["EDID"]);
+
+      xrandrMonitor.Properties.Add("Hash", edidHash);
+    }
+  }
+}
+
+void GatherXrandrProps() {
+  xrandrProps = RunCommand("xrandr", "--props --verbose");
+  xrandrPropsLines = xrandrProps.Split(Environment.NewLine);
+}
+
+void ParseScreenInfo()
+{
+  Regex regex = new(@"^(\w+) 0: minimum (\d+) x (\d+), current (\d+) x (\d+), maximum (\d+) x (\d+)");
+  string screeenInfoLine = xrandrPropsLines[0];
+  Match match = regex.Match(screeenInfoLine);
+
+  screenInfo = new ScreenInfo(
+    Name: match.Groups[1].Value,
+    MinimumWidth: int.Parse(match.Groups[2].Value),
+    MinimumHeight: int.Parse(match.Groups[3].Value),
+    CurrentWidth: int.Parse(match.Groups[4].Value),
+    CurrentHeight: int.Parse(match.Groups[5].Value),
+    MaximumWidth: int.Parse(match.Groups[6].Value),
+    MaximumHeight: int.Parse(match.Groups[7].Value)
+  );
+}
+
+void ParseMonitorOutputs()
+{
+  List<MonitorOutput> monitors = new();
+  string monitorOutputsProps = string.Join(Environment.NewLine, xrandrPropsLines.Skip(1));
+  Regex monitorOutputRegex = new(@"^[^\s]+.*?(?=^[^\s]+|\z)", RegexOptions.Multiline | RegexOptions.Singleline);
+  MatchCollection monitorOutputMatchCollection = monitorOutputRegex.Matches(monitorOutputsProps);
+
+  foreach (Match monitorOutputMatch in monitorOutputMatchCollection)
+  {
+    string[] monitorOutputPropsLines = monitorOutputMatch.Value.Split(Environment.NewLine);
+    string? propName = null;
+    StringBuilder? propValue = null;
+    MonitorOutput? monitorOutput = null;
+
+    foreach (string monitorOutputPropsLine in monitorOutputPropsLines)
+    {
+      // Monitor output
+      if (new Regex(@"^[^\s]").IsMatch(monitorOutputPropsLine))
+      {
+        Regex monitorOutputPropsRegex = new(@"^(\S+)\s(disconnected|connected)(?: ([^()]+))? (?:\(([^)]+)\))?(?: ([^()]+))?( \d+mm x \d+mm)?");
+        Match monitorOutputPropsMatch = monitorOutputPropsRegex.Match(monitorOutputPropsLine);
+
+        monitorOutput = new(
+          Name: monitorOutputPropsMatch.Groups[1].Value,
+          Connected: monitorOutputPropsMatch.Groups[2].Value == "connected",
+          Mode: monitorOutputPropsMatch.Groups[3].Success ? monitorOutputPropsMatch.Groups[3].Value : "",
+          Position: monitorOutputPropsMatch.Groups[4].Value,
+          SizeMM: monitorOutputPropsMatch.Groups[6].Success ? monitorOutputPropsMatch.Groups[6].Value : "",
+          Properties: new Dictionary<string, string>(),
+          Modes: new List<ModeInfo>()
+        );
+
+        monitors.Add(monitorOutput);
+      }
+      else
+      {
+        Regex monitorOutputPropsKeyValueRegex = new(@"^	([^\s]+):(.*)$");
+        Match monitorOutputPropsKeyValueMatch = monitorOutputPropsKeyValueRegex.Match(monitorOutputPropsLine);
+        Regex monitorOutputPropsValueRegex = new(@"^	\s+(.*)$");
+        Match monitorOutputPropsValueMatch = monitorOutputPropsValueRegex.Match(monitorOutputPropsLine);
+        Regex monitorOutputModeInfoHeaderRegex = new(@"^  (\d+x\d+)\s");
+        Match monitorOutputModeInfoHeaderMatch = monitorOutputModeInfoHeaderRegex.Match(monitorOutputPropsLine);
+        Regex monitorOutputModeInfoValueRegex = new(@"^        (h|v):\s");
+        Match monitorOutputModeInfoValueMatch = monitorOutputModeInfoValueRegex.Match(monitorOutputPropsLine);
+
+        void addPropIfNotNull()
+        {
+          if (monitorOutput is null)
+          {
+            return;
+          }
+
+          if (propName is not null
+            && propValue is not null)
+          {
+            monitorOutput.Properties.Add(propName, propValue.ToString());
+          }
+
+          propName = null;
+          propValue = null;
+        }
+
+        // Propertie Key Value
+        if (monitorOutputPropsKeyValueMatch.Success)
+        {
+          addPropIfNotNull();
+
+          propName = monitorOutputPropsKeyValueMatch.Groups[1].Value;
+          propValue = new();
+
+          propValue.Append(monitorOutputPropsKeyValueMatch.Groups[2].Value.Trim());
+        }
+        // Propertie Value
+        else if (monitorOutputPropsValueMatch.Success)
+        {
+          if (propValue is null)
+          {
+            continue;
+          }
+
+          propValue.Append(Environment.NewLine);
+          propValue.Append(monitorOutputPropsValueMatch.Groups[1].Value.Trim());
+        }
+        // Mode info header
+        else if (monitorOutputModeInfoHeaderMatch.Success)
+        {
+          addPropIfNotNull();
+        }
+        // Mode info value
+        else if (monitorOutputModeInfoValueMatch.Success)
+        {
+        }
+      }
+    }
+  }
+
+  xrandrMonitors = monitors.ToArray();
+}
+
+bool DependenciesMet()
+{
+  if (IsXrandrAvailable())
+  {
+    return true;
+  }
+  else
+  {
+    Console.WriteLine("xrandr is required.");
+
+    return false;
+  }
+}
+
+bool IsXrandrAvailable()
+{
+  return !string.IsNullOrEmpty(RunCommand("which", "xrandr"));
+}
+
+string RunCommand(string cmd, string args = "")
+{
+  Process process = new()
+  {
+    StartInfo = new ProcessStartInfo
+    {
+      FileName = cmd,
+      Arguments = args,
+      RedirectStandardOutput = true,
+      UseShellExecute = false,
+      CreateNoWindow = true
+    }
+  };
+
+  process.Start();
+
+  return process.StandardOutput.ReadToEnd();
+}
+
+string ComputeChecksum(string input)
+{
+  using SHA256 sha256 = SHA256.Create();
+
+  byte[] bytes = Encoding.UTF8.GetBytes(input);
+  byte[] hash = sha256.ComputeHash(bytes);
+
+  return Convert.ToHexString(hash.Take(8).ToArray());
+}
+
+record ScreenInfo(
+  string Name,
+  int MinimumWidth,
+  int MinimumHeight,
+  int CurrentWidth,
+  int CurrentHeight,
+  int MaximumWidth,
+  int MaximumHeight
+);
+
+internal record MonitorOutput(
+  string Name,
+  bool Connected,
+  string Mode,
+  string Position,
+  string SizeMM,
+  Dictionary<string, string> Properties,
+  List<ModeInfo> Modes
+);
+
+internal record ModeInfo
+{
+  public required string Name { get; set; }
+  public required string Clock { get; set; }
+  public required string HSize { get; set; }
+  public required string VSize { get; set; }
+  public required string Flags { get; set; }
+}
