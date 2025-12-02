@@ -22,6 +22,34 @@ ParseScreenInfo();
 ParseMonitorOutputs();
 ComputeEdidHash();
 
+if (args.Length > 1
+  && args[0] == "xrandr") {
+  string xrandrCommand = string.Join(' ', args);
+  Regex xrandrCommandDevicesRegex = new(@"--device\s(\S+)");
+  MatchCollection xrandrCommandDevicesRegexMatchCollection = xrandrCommandDevicesRegex.Matches(xrandrCommand);
+
+  foreach(Match xrandrCommandDevicesRegexMatch in xrandrCommandDevicesRegexMatchCollection)
+  {
+    string deviceArgument = xrandrCommandDevicesRegexMatch.Groups[1].Value;
+    string deviceHash = deviceArgument;
+    string? outputName = 
+      xrandrMonitors?
+        .Where(
+          @item =>
+            @item.Properties.ContainsKey("Hash")
+            && @item.Properties["Hash"] == deviceHash)
+        .Select(@item => @item.Name)
+        .FirstOrDefault();
+    Regex outputArgumentRegex = new($@"--device\s{deviceHash}");
+    
+    xrandrCommand = outputArgumentRegex.Replace(xrandrCommand, $"--output {outputName}");
+  }
+
+  Console.WriteLine(xrandrCommand);
+
+  return 0;
+}
+
 if (args.Length == 2
   && args[0] == "--device") {
   targetDevice = args[1];
@@ -46,8 +74,38 @@ if (args.Length == 2
   return 0;
 }
 
-ShowMonitors(true);
-ShowMonitors(false);
+if (args.Length == 1
+  && args[0] == "--json") {
+  List<string> outputMonitorJsonList = new();
+  string screenInfoJson = $"'screen_info': {{ 'name': '{screenInfo?.Name}', 'minimum_width': '{screenInfo?.MinimumWidth}', 'minimum_height': '{screenInfo?.MinimumHeight}', 'current_width': '{screenInfo?.CurrentWidth}', 'current_height': '{screenInfo?.CurrentHeight}', 'maximum_width': '{screenInfo?.MaximumWidth}', 'maximum_height': '{screenInfo?.MaximumHeight} '}}";
+
+  foreach(MonitorOutput monitorOutput in xrandrMonitors!)
+  {
+    List<string> propertiesKeyValuesList = new();
+
+    foreach(string propertyKey in monitorOutput?.Properties.Keys)
+    {
+      propertiesKeyValuesList.Add($"{{ 'key': '{propertyKey}', 'value': '{monitorOutput?.Properties[propertyKey]}' }}");
+    }
+
+    outputMonitorJsonList.Add($"{{ 'name': '{monitorOutput?.Name}', 'connected': '{monitorOutput?.Connected}', 'primary': '{monitorOutput?.Primary}', 'mode': '{monitorOutput?.Mode}', 'position': '{monitorOutput?.Position}', 'size_mm': '{monitorOutput?.SizeMM}', 'properties': [{string.Join(',', propertiesKeyValuesList)}] }}");
+  }
+
+  Console.WriteLine(
+    $$"""
+    {
+      {{screenInfoJson}},
+      'monitor_output': [
+        {{string.Join(',', outputMonitorJsonList)}}
+      ]
+    }
+    """);
+
+  return 0;
+}
+
+ShowMonitors(connected: true);
+ShowMonitors(connected: false);
 
 return 0;
 
@@ -110,7 +168,7 @@ void ParseMonitorOutputs()
 {
   List<MonitorOutput> monitors = new();
   string monitorOutputsProps = string.Join(Environment.NewLine, xrandrPropsLines.Skip(1));
-  Regex monitorOutputRegex = new(@"^[^\s]+.*?(?=^[^\s]+|\z)", RegexOptions.Multiline | RegexOptions.Singleline);
+  Regex monitorOutputRegex = new(@"^\S+.*?(?=^\S+|\z)", RegexOptions.Multiline | RegexOptions.Singleline);
   MatchCollection monitorOutputMatchCollection = monitorOutputRegex.Matches(monitorOutputsProps);
 
   foreach (Match monitorOutputMatch in monitorOutputMatchCollection)
@@ -123,26 +181,71 @@ void ParseMonitorOutputs()
     foreach (string monitorOutputPropsLine in monitorOutputPropsLines)
     {
       // Monitor output
-      if (new Regex(@"^[^\s]").IsMatch(monitorOutputPropsLine))
+      if (new Regex(@"^\S").IsMatch(monitorOutputPropsLine))
       {
-        Regex monitorOutputPropsRegex = new(@"^(\S+)\s(disconnected|connected)(?: ([^()]+))? (?:\(([^)]+)\))?(?: ([^()]+))?( \d+mm x \d+mm)?");
-        Match monitorOutputPropsMatch = monitorOutputPropsRegex.Match(monitorOutputPropsLine);
+        // Disconnected
+        if (monitorOutputPropsLine.IndexOf("disconnected") > 0)
+        {
+          Regex monitorOutputPropsRegex = new(@"^(\S+)\sdisconnected\s(primary)?\s*\(([^)]+)\)");
+          Match monitorOutputPropsMatch = monitorOutputPropsRegex.Match(monitorOutputPropsLine);
 
-        monitorOutput = new(
-          Name: monitorOutputPropsMatch.Groups[1].Value,
-          Connected: monitorOutputPropsMatch.Groups[2].Value == "connected",
-          Mode: monitorOutputPropsMatch.Groups[3].Success ? monitorOutputPropsMatch.Groups[3].Value : "",
-          Position: monitorOutputPropsMatch.Groups[4].Value,
-          SizeMM: monitorOutputPropsMatch.Groups[6].Success ? monitorOutputPropsMatch.Groups[6].Value : "",
-          Properties: new Dictionary<string, string>(),
-          Modes: new List<ModeInfo>()
-        );
+          monitorOutput = new(
+            Name: monitorOutputPropsMatch.Groups[1].Value,
+            Connected: false,
+            Primary: monitorOutputPropsMatch.Groups[2].Value == "primary",
+            Mode: "",
+            Position: monitorOutputPropsMatch.Groups[3].Value,
+            SizeMM: "",
+            Properties: new Dictionary<string, string>(),
+            Modes: new List<ModeInfo>()
+          );
+        }
+        // Connected
+        else
+        {
+          Regex resolutionInfoRegex = new(@"^\S+\sconnected\s(primary)?\s*\([^)]+\)");
+
+          // Displaying
+          if (resolutionInfoRegex.IsMatch(monitorOutputPropsLine))
+          {
+            Regex monitorOutputPropsRegex = new(@"^(\S+)\sconnected\s(primary)?\s*\(([^)]+)\)");
+            Match monitorOutputPropsMatch = monitorOutputPropsRegex.Match(monitorOutputPropsLine);
+
+            monitorOutput = new(
+              Name: monitorOutputPropsMatch.Groups[1].Value,
+              Connected: true,
+              Primary: monitorOutputPropsMatch.Groups[2].Value == "primary",
+              Mode: "",
+              Position: monitorOutputPropsMatch.Groups[3].Value,
+              SizeMM: "",
+              Properties: new Dictionary<string, string>(),
+              Modes: new List<ModeInfo>()
+            );
+          }
+          // Not displaying
+          else
+          {
+            Regex monitorOutputPropsRegex = new(@"^(\S+)\sconnected\s\S+\s\(\S+\)\s*(\S+)\s*(primary)?\s*\(([^)]+)\)\s+(\d+mm x \d+mm)");
+            Match monitorOutputPropsMatch = monitorOutputPropsRegex.Match(monitorOutputPropsLine);
+
+            monitorOutput = new(
+              Name: monitorOutputPropsMatch.Groups[1].Value,
+              Connected: true,
+              Primary: monitorOutputPropsMatch.Groups[3].Value == "primary",
+              Mode: monitorOutputPropsMatch.Groups[2].Value,
+              Position: monitorOutputPropsMatch.Groups[4].Value,
+              SizeMM: monitorOutputPropsMatch.Groups[5].Value,
+              Properties: new Dictionary<string, string>(),
+              Modes: new List<ModeInfo>()
+            );
+          }
+        }
 
         monitors.Add(monitorOutput);
       }
       else
       {
-        Regex monitorOutputPropsKeyValueRegex = new(@"^	([^\s]+):(.*)$");
+        Regex monitorOutputPropsKeyValueRegex = new(@"^	(\S+):(.*)$");
         Match monitorOutputPropsKeyValueMatch = monitorOutputPropsKeyValueRegex.Match(monitorOutputPropsLine);
         Regex monitorOutputPropsValueRegex = new(@"^	\s+(.*)$");
         Match monitorOutputPropsValueMatch = monitorOutputPropsValueRegex.Match(monitorOutputPropsLine);
@@ -263,9 +366,10 @@ record ScreenInfo(
   int MaximumHeight
 );
 
-internal record MonitorOutput(
+record MonitorOutput(
   string Name,
   bool Connected,
+  bool Primary,
   string Mode,
   string Position,
   string SizeMM,
@@ -273,7 +377,7 @@ internal record MonitorOutput(
   List<ModeInfo> Modes
 );
 
-internal record ModeInfo
+record ModeInfo
 {
   public required string Name { get; set; }
   public required string Clock { get; set; }
